@@ -1,0 +1,1152 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\IfFileExists{spanish.ldf}{%
+  \usepackage[spanish,es-noshorthands]{babel}%
+}{%
+  \usepackage[english]{babel}%
+  \addto\captionsenglish{%
+    \renewcommand{\contentsname}{\'Indice}%
+    \renewcommand{\figurename}{Figura}%
+    \renewcommand{\tablename}{Tabla}%
+    \renewcommand{\refname}{Referencias}%
+  }%
+}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{float}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\floatname{algorithm}{Algoritmo}
+\renewcommand{\algorithmicrequire}{\textbf{Entrada:}}
+\renewcommand{\algorithmicensure}{\textbf{Salida:}}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\x}{\mathbf{x}}
+\newcommand{\y}{\mathbf{y}}
+\newcommand{\vv}{\mathbf{v}}
+
+\title{Fast Marching y m\'etodos afines para planificaci\'on de caminos\\
+\large Variantes num\'ericas, FM$^2$, anisotrop\'ia, m\'etodo del calor y
+extracci\'on del camino\\
+Notas t\'ecnicas de la biblioteca \code{fmplanner}}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Estas notas complementan el art\'iculo \emph{Fast Marching Methods in Path
+Planning} (Valero-G\'omez, G\'omez, Garrido y Moreno), incluido en el
+repositorio original. Aquel trabajo se centra en el uso de Fast Marching
+(FM) y FM$^2$ para planificar trayectorias; aqu\'i se describe c\'omo est\'a
+implementado todo en la biblioteca Python \code{fmplanner}:
+\begin{itemize}
+\item la discretizaci\'on num\'erica de FM (primer y segundo orden, 4 y 8
+  vecinos), el tratamiento de obst\'aculos y de la fuente puntual;
+\item FM$^*$ y Fast Sweeping;
+\item FM$^2$ con saturaci\'on;
+\item una versi\'on anis\'otropa basada en una m\'etrica de Riemann y en
+  la f\'ormula de Hopf--Lax;
+\item el m\'etodo del calor, que calcula distancias geod\'esicas con dos
+  sistemas lineales;
+\item la extracci\'on del camino: integradores de Euler, Heun, RK4 y RK45
+  adaptativo, la direcci\'on correcta en el caso anis\'otropo y los atajos
+  por l\'inea de vista.
+\end{itemize}
+Todas las tablas y figuras se generan con \code{benchmark.py}
+(este archivo es la versi\'on con las tablas incrustadas).
+\end{abstract}
+
+\tableofcontents
+
+%======================================================================
+\section{La ecuaci\'on eikonal}
+%======================================================================
+
+Sea $\Omega\subset\mathbb{R}^2$ el espacio libre y $F(\x)>0$ la velocidad
+de propagaci\'on de un frente que parte de un conjunto de fuentes
+$\Gamma\subset\Omega$. El tiempo de llegada $T(\x)$ cumple la ecuaci\'on
+eikonal
+\begin{equation}
+  |\nabla T(\x)|\,F(\x) = 1,\quad \x\in\Omega,\qquad T=0 \text{ en } \Gamma .
+  \label{eq:eikonal}
+\end{equation}
+$T(\x)$ es el tiempo m\'inimo para ir de $\Gamma$ a $\x$ con velocidad local
+$F$:
+\begin{equation}
+  T(\x)=\min_{\gamma:\,\Gamma\to\x}\int_\gamma \frac{ds}{F} .
+  \label{eq:control}
+\end{equation}
+Cuando $F\equiv 1$, $T$ es la distancia geod\'esica, que en un dominio sin
+obst\'aculos se reduce a la distancia eucl\'idea. Llamamos $f=1/F$ coste
+o \emph{lentitud} de una onda al propagarse por un medio.
+
+Se discretiza en una rejilla con paso $h=1$ p\'ixel; $T_{ij}$ aproxima
+$T(i,j)$. Los obst\'aculos no forman parte de $\Omega$: sus celdas no se
+calculan nunca (en el c\'odigo, $T=\infty$).
+
+\paragraph{Por qu\'e un esquema \emph{upwind}.} La informaci\'on viaja
+desde las fuentes hacia fuera a lo largo de las caracter\'isticas (las geod\'esicas), que cortan perpendicularmente los frentes de onda.
+Las derivadas deben aproximarse con valores \emph{aguas
+arriba}, es decir, con vecinos de tiempo de llegada $T$ menor. Unas diferencias centradas
+mezclar\'ian informaci\'on de ambos lados de una cresta (donde se
+encuentran dos frentes), y el esquema no ser\'ia estable.
+
+%======================================================================
+\section{FM de primer orden con 4 vecinos}
+%======================================================================
+
+\subsection{Actualizaci\'on local}
+
+Con diferencias regresivas de primer orden y selecci\'on upwind
+(esquema de Godunov), en la celda $(i,j)$:
+\begin{equation}
+  \max\!\left(\frac{T_{ij}-T_x}{h},0\right)^{\!2}
+ +\max\!\left(\frac{T_{ij}-T_y}{h},0\right)^{\!2} = f_{ij}^2,
+ \label{eq:godunov}
+\end{equation}
+usando el valor mínimo de los vecinos: $T_x=\min(T_{i,j-1},T_{i,j+1})$ y $T_y=\min(T_{i-1,j},T_{i+1,j})$.
+Si $|T_x-T_y|\ge h f$, solo cuenta el eje de menor valor y
+$T=\min(T_x,T_y)+hf$. En caso contrario se resuelve la cuadr\'atica
+completa:
+\[
+  T=\tfrac12\Bigl(T_x+T_y+\sqrt{2h^2f^2-(T_x-T_y)^2}\Bigr).
+\]
+
+\subsection{Forma general de la actualizaci\'on}
+
+Todas las variantes de diferencias finitas de este documento llevan a la
+misma estructura: una suma de t\'erminos cuadr\'aticos, uno por cada
+direcci\'on de la plantilla,
+\begin{equation}
+  \sum_k \alpha_k\,(T-\beta_k)^2 = f^2,
+  \label{eq:general}
+\end{equation}
+donde $\alpha_k$ y $\beta_k$ dependen del orden y de la separaci\'on
+entre nodos (tabla~\ref{tab:alphabeta}). En primer orden,
+$\alpha_k=1/h_k^2$ y $\beta_k=t_k$, el valor del vecino aguas arriba en
+esa direcci\'on. Desarrollando se obtiene $AT^2-2BT+C=0$, con
+$A=\sum\alpha_k$, $B=\sum\alpha_k\beta_k$ y
+$C=\sum\alpha_k\beta_k^2-f^2$, cuya ra\'iz \'util es
+\begin{equation}
+  T=\frac{B+\sqrt{B^2-AC}}{A}.
+\end{equation}
+
+\paragraph{Causalidad.} La soluci\'on solo es v\'alida (causal) si $T\ge t_k$
+para todos los t\'erminos usados: la informaci\'on debe venir de nodos
+con menor tiempo. Si no se cumple, o si el discriminante es negativo, se
+descarta la direcci\'on con mayor $t_k$ y se repite. Con un solo
+t\'ermino, $T=\beta+f/\sqrt{\alpha}$, que siempre es causal. Es la
+funci\'on \code{solve\_upwind} de \code{fm.py}.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lccc}
+\toprule
+ & Separaci\'on $h_k$ & $\alpha_k$ & $\beta_k$\\
+\midrule
+Ejes, 1.$^{\rm er}$ orden       & $h$         & $1/h^2$        & $t_1$\\
+Ejes, 2.$^{\rm o}$ orden        & $h$         & $9/(4h^2)$     & $(4t_1-t_2)/3$\\
+Diagonales, 1.$^{\rm er}$ orden & $\sqrt2\,h$ & $1/(2h^2)$     & $t_1$\\
+Diagonales, 2.$^{\rm o}$ orden  & $\sqrt2\,h$ & $9/(8h^2)$     & $(4t_1-t_2)/3$\\
+\bottomrule
+\end{tabular}
+\caption{Coeficientes de la ecuaci\'on~\eqref{eq:general}. $t_1$ es el
+vecino aguas arriba a un paso y $t_2$ el siguiente en la misma
+direcci\'on.}
+\label{tab:alphabeta}
+\end{table}
+
+\subsection{El bucle de Fast Marching}
+
+Fast Marching (Sethian, 1996) resuelve el sistema discreto en una sola
+pasada aceptando los nodos en orden creciente de $T$, como el algoritmo
+de Dijkstra. Cada nodo est\'a en uno de tres estados: \emph{lejano},
+\emph{frente} (valor provisional, en una cola de prioridad) o
+\emph{aceptado} (valor definitivo).
+
+\begin{algorithm}[H]
+\caption{Fast Marching (\code{arrival\_time})}
+\begin{algorithmic}[1]
+\Require mapa libre, fuentes $\Gamma$, lentitud $f$, destino opcional $\x_g$
+\State $T\gets\infty$; inicializar $\Gamma$ y su entorno (secci\'on~\ref{sec:init}) y meterlos en la cola
+\While{la cola no est\'e vac\'ia}
+  \State $k\gets$ extraer el nodo de menor prioridad; \textbf{si} ya est\'a aceptado, \textbf{continuar}
+  \State aceptar $k$; \textbf{si} $k=\x_g$, \textbf{terminar}
+  \For{cada vecino libre $q$ de $k$ no aceptado}
+     \State $t\gets$ actualizaci\'on local en $q$ usando solo vecinos aceptados
+     \If{$t<T_q$} $T_q\gets t$; insertar $q$ en la cola \EndIf
+  \EndFor
+\EndWhile
+\State \Return $T$ (los nodos no aceptados quedan en $\infty$)
+\end{algorithmic}
+\end{algorithm}
+
+Con una cola binaria (\code{heapq}) el coste es $O(N\log N)$. La
+cola admite entradas duplicadas: en lugar de reordenar un nodo cuando su
+valor baja, se inserta de nuevo y las entradas obsoletas se ignoran al
+extraerlas.
+
+\subsection{Obst\'aculos}
+\label{sec:obstaculos}
+
+En \code{fmplanner}, las celdas de obst\'aculo
+simplemente no existen para el algoritmo: nunca entran en la cola ni
+participan en una actualizaci\'on. As\'i la onda no puede entrar en ellas
+y no hay divisiones por cero.
+
+Con 4 vecinos, una pared en diagonal (dos celdas libres que solo se tocan
+por una esquina) es estanca de forma natural. Con 8 vecinos no: un paso
+diagonal podr\'ia \emph{atravesar} la pared. Por eso un vecino diagonal
+$(i+d_i,j+d_j)$ solo se usa si al menos una de las dos celdas
+intermedias, $(i+d_i,j)$ o $(i,j+d_j)$, es libre (\code{diag\_open}).
+
+%======================================================================
+\section{Segundo orden}
+%======================================================================
+
+\subsection{Diferencias regresivas de dos puntos}
+
+La solución de primer orden tiene un error $O(h)$. Con dos nodos aguas
+arriba se obtiene una aproximaci\'on de orden $O(h^2)$:
+\begin{equation}
+  \frac{\partial T}{\partial x}\approx \frac{3T_{ij}-4T_{i,j-1}+T_{i,j-2}}{2h}.
+\end{equation}
+Al elevarla al cuadrado y sacar factor com\'un,
+\[
+  \left(\frac{3T-4t_1+t_2}{2h}\right)^2
+  =\frac{9}{4h^2}\left(T-\frac{4t_1-t_2}{3}\right)^2,
+\]
+que es un t\'ermino de la forma~\eqref{eq:general} con $\alpha=9/(4h^2)$
+y $\beta=(4t_1-t_2)/3$. Por tanto, la misma manera de resolver la ecuación sirve para ambos
+\'ordenes.
+
+\subsection{Cu\'ando se usa}
+
+El t\'ermino de segundo orden se usa en una direcci\'on solo si el
+segundo vecino $t_2$ est\'a aceptado y $t_2\le t_1$ (el tiempo decrece
+mon\'otonamente hacia atr\'as). En otro caso, por ejemplo junto a un
+obst\'aculo o cerca de la fuente, esa direcci\'on se queda en primer
+orden. Si la ecuaci\'on resultante no tiene soluci\'on causal, se
+recurre a la de primer orden completa.
+
+\subsection{La fuente puntual}
+\label{sec:init}
+
+Alrededor de una fuente puntual, $T=|\x-\x_0|$ no es derivable: los
+frentes son circunferencias de curvatura $1/r$, muy grande cerca de
+$\x_0$. Ah\'i el esquema de segundo orden comete errores de orden $h$
+que luego se transportan a todo el dominio y anulan la ventaja del
+orden. La soluci\'on habitual es inicializar exactamente un entorno de la
+fuente:
+\[
+  T(\x)=|\x-\x_0|\,\tfrac12\bigl(f(\x_0)+f(\x)\bigr)
+  \quad\text{si } |\x-\x_0|\le r_0
+  \text{ y el segmento } \x_0\x \text{ no corta obst\'aculos.}
+\]
+Esos nodos se fijan: ninguna actualizaci\'on posterior puede
+cambiarlos. Esto importa especialmente en segundo orden, cuyo error local
+puede ser negativo y \emph{rebajar\'ia} los valores exactos. El
+par\'ametro es \code{init\_radius} (por defecto, $r_0=3$ p\'ixeles); la
+tabla~\ref{tab:errores} muestra su efecto.
+
+%======================================================================
+\section{Ocho vecinos: dos plantillas}
+%======================================================================
+
+\subsection{Idea}
+
+El m\'odulo del gradiente no depende de la base ortonormal en la que se
+exprese. Si $\mathbf u=(1,1)/\sqrt2$ y $\mathbf v=(1,-1)/\sqrt2$,
+\begin{equation}
+  |\nabla T|^2=T_x^2+T_y^2=T_{\mathbf u}^2+T_{\mathbf v}^2 .
+\end{equation}
+Por tanto, la ecuaci\'on~\eqref{eq:eikonal} puede discretizarse con la
+plantilla de ejes (4 vecinos a distancia $h$) o con la diagonal (4
+vecinos a distancia $\sqrt2 h$). La segunda es la primera girada
+$45^\circ$; con la separaci\'on $\sqrt2h$, los coeficientes se dividen
+por 2 (tabla~\ref{tab:alphabeta}). Es la idea de los \emph{multistencil
+fast marching methods} (MSFM) de Hassouna y Farag (2007).
+
+Cada plantilla es exacta para frentes planos alineados con sus ejes y
+comete el mayor error a $45^\circ$ de ellos. Combin\'andolas, el error
+depende mucho menos de la direcci\'on (figura~\ref{fig:angulo}). Con 8
+vecinos, al aceptar un nodo se actualizan tambi\'en sus vecinos
+diagonales.
+
+\subsection{C\'omo combinar las dos estimaciones}
+
+En cada celda se obtienen dos valores: $T^{(1)}$, con la plantilla de
+ejes, y $T^{(2)}$, con la diagonal. MSFM toma el m\'inimo. Las pruebas
+de la tabla~\ref{tab:combinar} muestran que la mejor elecci\'on depende
+del orden:
+\begin{itemize}
+\item \textbf{Primer orden: m\'inimo.} El esquema de primer orden
+  siempre \emph{sobrestima} la distancia (el error es $\ge0$ en todas
+  las direcciones, figura~\ref{fig:angulo}), as\'i que el m\'inimo se
+  queda con la estimaci\'on menos mala.
+\item \textbf{Segundo orden: media.} El error local de segundo orden
+  cambia de signo seg\'un la direcci\'on y puede ser negativo. El
+  m\'inimo escoge siempre la estimaci\'on m\'as baja, y ese sesgo se
+  acumula frente a frente: con el m\'inimo, el error medio es m\'as del
+  doble que con la media.
+\end{itemize}
+En \code{fmplanner} esto lo controla \code{combine="auto"}: m\'inimo en
+primer orden y media en segundo. Si en una celda solo una plantilla tiene
+vecinos aceptados, se usa esa. La elecci\'on de la media es emp\'irica,
+de estas notas, y no forma parte de MSFM.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{clrrr}
+\toprule
+Orden & Combinaci\'on & $\overline{|e|}$ & $\max|e|$ & $\overline{e}$\\
+\midrule
+1 & m\'inimo & 0.335 & 0.678 & +0.335\\
+1 & media & 0.475 & 0.839 & +0.475\\
+2 & m\'inimo & 0.235 & 0.393 & -0.235\\
+2 & media & 0.090 & 0.173 & -0.090\\
+\bottomrule
+\end{tabular}
+\caption{Ocho vecinos con $r_0=3$: combinaci\'on por m\'inimo o por
+media. Rejilla de $201\times201$ sin obst\'aculos, fuente en el centro;
+$e=T-d$ en p\'ixeles, con $d$ la distancia eucl\'idea exacta.}
+\label{tab:combinar}
+\end{table}
+
+\paragraph{Coste.} Cada aceptaci\'on actualiza 8 vecinos en vez de 4, y
+cada actualizaci\'on resuelve dos plantillas. En la implementaci\'on en
+Python puro, el tiempo se multiplica por entre 3,5 y 4,5
+(tabla~\ref{tab:mapa}).
+
+%======================================================================
+\section{\texorpdfstring{FM$^*$}{FM*}: Fast Marching con heur\'istica}
+%======================================================================
+
+Para planificar un camino solo hace falta $T$ entre el inicio y el
+destino. La primera mejora es parar al aceptar el destino
+(\code{goal=...}): como FM acepta en orden de $T$, se habr\'a calculado
+todo el c\'irculo geod\'esico de radio $T(\x_g)$.
+
+FM$^*$ hace con FM lo mismo que A$^*$ con Dijkstra: ordena la cola por
+\[
+  T(\x)+w\,H(\x),\qquad H(\x)=\frac{|\x-\x_g|}{F_{\max}},\qquad 0\le w\le 1,
+\]
+donde $H$ es una cota inferior del tiempo que queda hasta el destino (en
+l\'inea recta y a la m\'axima velocidad). As\'i se exploran primero los
+nodos que est\'an en camino hacia el destino. Es la idea del FM$^2$*
+del art\'iculo del repositorio.
+
+\paragraph{Precio: deja de ser exacto.} En un grafo, A$^*$ con una
+heur\'istica consistente da el mismo resultado que Dijkstra. En Fast
+Marching no ocurre lo mismo: la actualizaci\'on de un nodo usa
+\emph{varios} vecinos aceptados, y al aceptar en orden de $T+wH$ un
+nodo puede aceptarse antes que un vecino con menor $T$ que habr\'ia
+contribuido a su valor. El resultado sobrestima $T$ y el camino se
+alarga.
+
+\paragraph{Peso de la heur\'istica y vecindad.} $w=0$ es FM con parada
+en el destino (exacto) y $w=1$ es FM$^*$ puro. La
+tabla~\ref{tab:fmstar} mide, en cuatro casos sobre
+\code{room\_test.png}, cu\'anto se alarga el camino respecto al de FM
+completo y qu\'e fracci\'on del espacio libre se explora. De ella se
+sacan dos conclusiones:
+\begin{itemize}
+\item Con 4 vecinos, el error de FM$^*$ es grande: hasta un 3,5\,\% de
+  longitud con $w=1$. Una explicaci\'on plausible es que la plantilla de
+  ejes es muy sensible al orden de aceptaci\'on: un nodo cuyos vecinos de
+  un eje a\'un no est\'an aceptados se calcula en una sola dimensi\'on.
+  Con 8 vecinos casi siempre hay alguna plantilla con informaci\'on
+  suficiente.
+\item Con 8 vecinos, bajar el peso a $w=0{,}9$ reduce el error a menos
+  del 0,1\,\% explorando entre un tercio y algo m\'as de la mitad del
+  mapa.
+\end{itemize}
+Por eso \code{fm\_star} y la opci\'on \code{-{}-fmstar} usan por defecto
+8 vecinos y $w=0{,}9$. La figura~\ref{fig:fmstar} muestra la zona
+explorada.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{ccrr}
+\toprule
+$w$ & Vecinos & Peor exceso de longitud (\%) & Nodos explorados (\%)\\
+\midrule
+1 & 4 & +3.53 & 28--62\\
+1 & 8 & +0.47 & 25--51\\
+0.9 & 4 & +2.27 & 36--64\\
+0.9 & 8 & +0.08 & 34--59\\
+0.75 & 4 & +1.99 & 44--77\\
+0.75 & 8 & +0.02 & 44--78\\
+0.5 & 4 & +0.44 & 60--93\\
+0.5 & 8 & -0.01 & 60--93\\
+\bottomrule
+\end{tabular}
+\caption{FM$^*$ de primer orden: exceso de longitud del camino (peor de
+cuatro casos) respecto a FM completo de primer orden con 4 vecinos, y
+porcentaje de celdas libres aceptadas.}
+\label{tab:fmstar}
+\end{table}
+
+%======================================================================
+\section{Fast Sweeping: una alternativa sin cola}
+%======================================================================
+
+Fast Sweeping (Zhao, 2005) resuelve \emph{el mismo} sistema discreto que
+FM de primer orden con 4 vecinos~\eqref{eq:godunov}, pero con una idea
+distinta: en lugar de ordenar los nodos en una cola para luego ser procesados, hace iteraciones de
+Gauss--Seidel alternando cuatro \'ordenes de recorrido de la rejilla,
+\[
+  (i\uparrow,j\uparrow),\quad(i\uparrow,j\downarrow),\quad
+  (i\downarrow,j\uparrow),\quad(i\downarrow,j\downarrow).
+\]
+Cada barrido propaga correctamente toda caracter\'istica cuya direcci\'on
+cae en su cuadrante. Las geod\'esicas que no cambian de cuadrante se
+resuelven en una iteraci\'on (cuatro barridos); cada cambio de cuadrante
+exige alguna iteraci\'on m\'as. El coste es $O(N)$ por iteraci\'on.
+
+\paragraph{Vectorizaci\'on por antidiagonales.} En el barrido
+$(i\uparrow,j\uparrow)$, el nodo $(i,j)$ necesita ya actualizados
+$(i-1,j)$ e $(i,j-1)$, que est\'an en la antidiagonal $i+j-1$. Los nodos
+de una misma antidiagonal $i+j=k$ no son vecinos entre s\'i, as\'i que se
+actualizan todos a la vez. 
+
+\paragraph{Comprobaci\'on.} Como ambos m\'etodos resuelven el mismo
+sistema, deben dar el mismo resultado. En \code{room\_test.png}, la
+diferencia m\'axima entre FM y Fast Sweeping es del orden de $10^{-9}$
+(la tolerancia de parada), con 3--4 iteraciones y unas tres veces menos
+tiempo. En mapas muy laber\'inticos el n\'umero de iteraciones crece, y
+FM vuelve a ser preferible. \code{fmplanner} usa Fast Sweeping para la
+primera pasada de FM$^2$.
+
+%======================================================================
+\section{\texorpdfstring{FM$^2$}{FM2}: Fast Marching Square}
+\label{sec:fm2}
+%======================================================================
+
+\subsection{Idea}
+
+El camino de FM con velocidad uniforme es el m\'as corto, pero roza las
+esquinas de los obst\'aculos: para un robot real no es seguro. FM$^2$
+(Garrido et al.) aplica Fast Marching dos veces:
+\begin{enumerate}
+\item \textbf{Primera pasada.} Se propaga una onda con velocidad 1 desde
+  todos los obst\'aculos. El resultado, $D(\x)$, es la distancia de cada
+  punto al obst\'aculo m\'as cercano.
+\item \textbf{Mapa de velocidades.} Se toma
+  \begin{equation}
+    F(\x)=\frac{\min\bigl(D(\x),\,d_{\rm sat}\bigr)}{d_{\rm sat}} ,
+    \label{eq:fm2}
+  \end{equation}
+  lenta junto a las paredes y m\'axima a partir de una distancia
+  $d_{\rm sat}$ (\emph{saturaci\'on}).
+\item \textbf{Segunda pasada.} Fast Marching desde el inicio con esa
+  velocidad, y extracci\'on del camino.
+\end{enumerate}
+Seg\'un~\eqref{eq:control}, el camino minimiza $\int ds/F$: le compensa
+alargarse un poco con tal de no acercarse a las paredes.
+
+\subsection{Detalles de implementaci\'on}
+
+\begin{itemize}
+\item \textbf{Fuentes de la primera pasada.} Solo hace falta el borde de
+  los obst\'aculos: las celdas de obst\'aculo con alg\'un vecino libre
+  (\code{obstacle\_boundary}). Se calcula sobre todo el mapa (tambi\'en
+  dentro de las paredes) con Fast Sweeping, que aqu\'i tarda menos de un
+  segundo.
+\item \textbf{Saturaci\'on.} Sin saturaci\'on ($d_{\rm sat}=\max D$,
+  como el \code{rescale} del original en Matlab), el camino busca el eje
+  medial de todo el espacio libre y da grandes rodeos en las zonas
+  amplias. Con saturaci\'on, a m\'as de $d_{\rm sat}$ de una pared la
+  velocidad es m\'axima y el camino vuelve a ser recto; es el
+  par\'ametro \code{saturation} (en p\'ixeles).
+\item \textbf{Velocidad positiva.} En las celdas libres $D\ge1$, as\'i
+  que $F\ge1/d_{\rm sat}>0$ y no hace falta ning\'un valor m\'inimo
+  artificial.
+\item \textbf{Variantes.} La segunda pasada puede usar cualquier variante
+  de FM (orden, vecinos, FM$^*$, lo que da FM$^{2*}$) o la versi\'on
+  anis\'otropa de la secci\'on~\ref{sec:aniso}.
+\end{itemize}
+
+\subsection{Resultados}
+
+La tabla~\ref{tab:fm2} y la figura~\ref{fig:fm2} comparan FM y FM$^2$.
+Con FM, la holgura m\'inima (distancia del camino a la pared m\'as
+cercana) es de 0,5--1 p\'ixel. Con FM$^2$ pasa a 12--22 p\'ixeles y, con FM$^2$ de segundo orden y 8
+vecinos, el giro m\'aximo entre pasos baja de $27$--$35^\circ$ a
+$2{,}5$--$4{,}5^\circ$: el camino es mucho m\'as suave. La saturaci\'on a 20 p\'ixeles acorta el
+camino un 11\,\% respecto a FM$^2$ sin saturaci\'on, con casi la misma
+holgura.
+
+\begin{table}[H]
+\centering
+\footnotesize
+\begin{tabular}{clrrrrr}
+\toprule
+Caso & M\'etodo & Longitud & Holgura m\'in. & Giro m\'ax. ($^\circ$) & Nodos & Tiempo (s)\\
+\midrule
+1 & FM (velocidad 1) & 521.7 & 0.5 & 35.1 & 207341 & 8.29\\
+1 & FM$^2$ sin saturaci\'on & 655.6 & 21.7 & 4.5 & 207341 & 8.01\\
+1 & FM$^2$, $d_{\rm sat}=20$ & 580.3 & 19.4 & 3.0 & 207341 & 8.19\\
+1 & FM$^2$, $d_{\rm sat}=20$, anis\'otropo $r=3$ & 621.8 & 20.9 & 19.5 & 207341 & 7.04\\
+1 & FM$^{2*}$, $d_{\rm sat}=20$ & 581.6 & 19.4 & 9.9 & 75061 & 2.71\\
+\midrule
+2 & FM (velocidad 1) & 637.5 & 1.0 & 27.5 & 207341 & 8.01\\
+2 & FM$^2$ sin saturaci\'on & 771.9 & 12.7 & 3.8 & 207341 & 8.56\\
+2 & FM$^2$, $d_{\rm sat}=20$ & 685.6 & 12.7 & 2.5 & 207341 & 8.63\\
+2 & FM$^2$, $d_{\rm sat}=20$, anis\'otropo $r=3$ & 752.7 & 12.7 & 40.7 & 207341 & 6.71\\
+2 & FM$^{2*}$, $d_{\rm sat}=20$ & 687.4 & 12.7 & 8.0 & 88999 & 3.14\\
+\bottomrule
+\end{tabular}
+\caption{FM y FM$^2$ (segundo orden, 8 vecinos, salvo FM$^{2*}$). La
+holgura y la longitud se miden en p\'ixeles; el giro m\'aximo, entre
+segmentos del camino remuestreado.}
+\label{tab:fm2}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.49\linewidth]{figs/fm2_speed_sat.png}
+\includegraphics[width=0.49\linewidth]{figs/fm2_paths.png}
+\caption{Izquierda: velocidad de FM$^2$ con $d_{\rm sat}=20$.
+Derecha: caminos del caso 1.}
+\label{fig:fm2}
+\end{figure}
+
+%======================================================================
+\section{Fast Marching anis\'otropo}
+\label{sec:aniso}
+%======================================================================
+
+\subsection{M\'etrica de Riemann}
+
+En el caso is\'otropo, el coste de moverse depende solo del punto. En el
+anis\'otropo depende tambi\'en de la \emph{direcci\'on}: por ejemplo, un
+veh\'iculo que avanza m\'as deprisa en una direcci\'on, una corriente, una
+pendiente o la preferencia por moverse en paralelo a las paredes. Se
+describe con un tensor m\'etrico $M(\x)$, una matriz $2\times2$
+sim\'etrica y definida positiva: el tiempo de recorrer un desplazamiento
+peque\~no $\vv$ es
+\begin{equation}
+  |\vv|_{M}=\sqrt{\vv^\top M(\x)\,\vv},
+  \qquad
+  T(\x)=\min_{\gamma}\int_\gamma |\dot\gamma|_{M}\,ds .
+\end{equation}
+La ecuaci\'on eikonal correspondiente es
+\begin{equation}
+  \sqrt{\nabla T^\top M^{-1}\nabla T}=1 .
+  \label{eq:eikonal_aniso}
+\end{equation}
+Con $M=I/F^2$ se recupera~\eqref{eq:eikonal}.
+
+\paragraph{Construcci\'on de $M$.} Si la velocidad es $F_1$ en la
+direcci\'on unitaria $\mathbf e$ y $F_2$ en su perpendicular $\mathbf n$,
+\begin{equation}
+  M=\frac{\mathbf e\mathbf e^\top}{F_1^2}+\frac{\mathbf n\mathbf n^\top}{F_2^2}
+\end{equation}
+(\code{metric\_from\_directions}). El cociente $r=F_1/F_2$ mide la
+anisotrop\'ia. La biblioteca incluye dos ejemplos:
+\begin{itemize}
+\item \code{constant\_metric}: igual en todo el mapa.
+\item \code{wall\_aligned\_metric}: \emph{FM$^2$ anis\'otropo}.
+  $\mathbf e$ es tangente a las paredes (perpendicular a $\nabla D$),
+  $F_1$ es la velocidad de FM$^2$ y $F_2=F_1/r$: acercarse o alejarse de
+  una pared cuesta $r$ veces m\'as que moverse en paralelo a ella. En el
+  eje medial, donde $\nabla D$ no est\'a definido, la m\'etrica vuelve
+  suavemente a ser is\'otropa.
+\end{itemize}
+
+\subsection{Actualizaci\'on de Hopf--Lax en triangulos}
+
+Con anisotrop\'ia no basta con las diferencias finitas por ejes: la
+direcci\'on \'optima ya no es la del gradiente. Se usa en su lugar la
+forma variacional (semi-lagrangiana) de la ecuaci\'on, la f\'ormula de
+Hopf--Lax, que tambi\'en emplean el algoritmo de Tsitsiklis (1995) y el
+FM sobre triangulaciones de Kimmel y Sethian (1998). Alrededor de la
+celda $\x$ se consideran los 8 tri\'angulos formados por dos vecinos
+consecutivos $\y_1,\y_2$ de la 8-vecindad (uno de eje y uno diagonal).
+Si el camino \'optimo llega a $\x$ desde un punto
+$\y(\lambda)=\y_1+\lambda(\y_2-\y_1)$ de ese lado y $T$ se interpola
+linealmente en \'el:
+\begin{equation}
+  T(\x)=\min_{0\le\lambda\le1}\;
+  \bigl[(1-\lambda)T_1+\lambda T_2+|\x-\y(\lambda)|_M\bigr].
+  \label{eq:hopflax}
+\end{equation}
+
+\paragraph{Soluci\'on cerrada.} Sean $\mathbf a=\x-\y_1$,
+$\mathbf e=\y_2-\y_1$, $A=\mathbf a^\top M\mathbf a$,
+$B=\mathbf a^\top M\mathbf e$, $C=\mathbf e^\top M\mathbf e$ y
+$\delta=T_2-T_1$. El t\'ermino de distancia es
+$\sqrt{q(\lambda)}$, con $q=A-2B\lambda+C\lambda^2$. Al anular la
+derivada, $\delta+(C\lambda-B)/\sqrt q=0$; elevando al cuadrado y
+eligiendo el signo adecuado,
+\begin{equation}
+  \lambda^*=\frac{1}{C}\left(B-\delta\sqrt{\frac{AC-B^2}{C-\delta^2}}\right),
+\end{equation}
+que solo existe si $C>\delta^2$, es decir, si la diferencia de tiempos
+entre $\y_1$ e $\y_2$ es menor que el coste de recorrer la arista. Se
+compara el valor en $\lambda^*$ (si cae en $(0,1)$) con los extremos
+$\lambda=0$ y $\lambda=1$, y se toma el m\'inimo. Si solo un vecino est\'a
+aceptado, se usa la arista: $T_1+|\x-\y_1|_M$ (funci\'on
+\code{hopf\_lax\_triangle}).
+
+Con $M=I$ este esquema es una alternativa a la de diferencias finitas.
+En la rejilla sin obst\'aculos su error relativo medio (0,44\,\%) es algo
+menor que el de FM de primer orden con 8 vecinos (0,76\,\%);
+figura~\ref{fig:angulo}.
+
+\subsection{Limitaci\'on: causalidad}
+
+Fast Marching acepta los nodos en orden de $T$. Esto es correcto si la
+direcci\'on \'optima de llegada a $\x$ cae dentro del tri\'angulo usado y
+los dos v\'ertices tienen menor $T$. Con anisotrop\'ia fuerte, las
+caracter\'isticas pueden formar un \'angulo grande con $\nabla T$, salir
+del tri\'angulo de 8 vecinos y depender de nodos a\'un no aceptados. La
+tabla~\ref{tab:aniso} lo cuantifica: con $r\le3$ el error medio queda
+por debajo del 1\,\%, pero con $r=5$ y la direcci\'on r\'apida a
+$30^\circ$ sube al 2,8\,\% (25\,\% en el peor punto). Para
+anisotrop\'ias fuertes existen m\'etodos espec\'ificos: Ordered Upwind
+Methods (Sethian y Vladimirsky, 2003), que usan plantillas de radio
+proporcional a la anisotrop\'ia, y FM-ASR (Mirebeau, 2014), que adapta la
+plantilla a cada celda mediante reducci\'on de bases de red. Quedan fuera
+del alcance de esta biblioteca.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{cccc}
+\toprule
+Cociente $F_1/F_2$ & \'Angulo ($^\circ$) & Error relativo medio (\%) & M\'aximo (\%)\\
+\midrule
+1 & 0 & 0.44 & 1.66\\
+1 & 30 & 0.44 & 1.66\\
+1.5 & 0 & 0.48 & 2.96\\
+1.5 & 30 & 0.48 & 3.42\\
+2 & 0 & 0.53 & 4.38\\
+2 & 30 & 0.56 & 5.49\\
+3 & 0 & 0.61 & 6.72\\
+3 & 30 & 0.79 & 10.61\\
+5 & 0 & 0.68 & 9.55\\
+5 & 30 & 2.78 & 25.02\\
+\bottomrule
+\end{tabular}
+\caption{FM anis\'otropo con m\'etrica constante en una rejilla de
+$101\times101$ sin obst\'aculos. La soluci\'on exacta es
+$|\x-\x_0|_M$. El \'angulo es el de la direcci\'on r\'apida.}
+\label{tab:aniso}
+\end{table}
+
+\paragraph{FM$^*$ anis\'otropo.} La heur\'istica debe ser una cota
+inferior del coste: $H(\x)=\sqrt{\lambda_{\min}}\,|\x-\x_g|$, con
+$\lambda_{\min}$ el menor autovalor de $M$ en todo el mapa.
+
+\subsection{Resultados}
+
+El camino de la figura~\ref{fig:aniso} se calcula con una m\'etrica
+constante en la que moverse en horizontal es dos veces m\'as r\'apido.
+Las geod\'esicas de una m\'etrica constante son rectas, y el camino
+correcto (azul) est\'a formado por tramos rectos entre esquinas. La
+diferencia con el descenso ingenuo por $-\nabla T$ se explica en la
+secci\'on~\ref{sec:extraccion}.
+
+%======================================================================
+\section{El m\'etodo del calor}
+\label{sec:calor}
+%======================================================================
+
+\subsection{Idea}
+
+Es un enfoque completamente distinto (Crane, Weischedel y Wardetzky,
+2013): no hay frente ni orden de aceptaci\'on, sino dos sistemas
+lineales. Se basa en la f\'ormula de Varadhan (1967): si $u_t$ es el
+calor que difunde desde la fuente durante un tiempo $t$,
+\begin{equation}
+  d(\x)=\lim_{t\to0}\sqrt{-4t\log u_t(\x)} .
+\end{equation}
+Usar la f\'ormula directamente es muy sensible a errores, pero de $u_t$
+s\'i se puede extraer con fiabilidad la \emph{direcci\'on} del gradiente
+de la distancia, y la distancia se recupera despu\'es resolviendo una
+ecuaci\'on de Poisson:
+
+\begin{algorithm}[H]
+\caption{M\'etodo del calor (\code{heat\_distance})}
+\begin{algorithmic}[1]
+\State \textbf{Calor:} resolver $(I+tL)\,u=\delta_\Gamma$ \Comment{un paso de Euler impl\'icito}
+\State \textbf{Direcci\'on:} $X=-\nabla u/|\nabla u|$ \Comment{campo unitario}
+\State \textbf{Poisson:} resolver $L\phi=-\nabla\cdot X$ y desplazar para que $\phi=0$ en $\Gamma$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Discretizaci\'on}
+
+\begin{itemize}
+\item $L$ es el laplaciano de grafo de 5 puntos sobre las celdas libres
+  (positivo semidefinido, $L=-\Delta$), con condici\'on de Neumann en
+  paredes y bordes: el calor no atraviesa los obst\'aculos porque no hay
+  aristas hacia ellos.
+\item $\nabla u$ se calcula por celdas: centrado si los dos vecinos son
+  libres y lateral si solo hay uno.
+\item $\nabla\cdot X$ se calcula con flujos en las caras entre celdas
+  libres (media de $X$ en las dos celdas), de modo que es la adjunta del
+  gradiente por caras y coherente con $L$.
+\item $L$ es singular (Neumann): se fija $\phi=0$ en una fuente
+  sustituyendo su fila por la identidad.
+\item Solo se resuelve en la componente conexa de las fuentes; el resto
+  queda en $\infty$.
+\end{itemize}
+Los dos sistemas son dispersos y se resuelven con \code{scipy.sparse}.
+Ambas matrices dependen solo del mapa: para muchas fuentes se pueden
+factorizar una vez y reutilizar, que es la gran ventaja del m\'etodo.
+
+\subsection{Elecci\'on de \texorpdfstring{$t$}{t} y desbordamiento por abajo}
+
+Crane et al.\ proponen $t=m\,h^2$ con $m=1$. Un $t$ mayor suaviza m\'as
+el resultado y redondea las esquinas: en el mapa, $T$ crece con $t$ y el
+camino se alarga ligeramente (tabla~\ref{tab:calor}).
+Aparece adem\'as un problema pr\'actico: la soluci\'on de un paso de Euler
+impl\'icito decae aproximadamente como $e^{-d/\sqrt t}$. En
+\code{room\_test.png}, con $t=1$, en la habitaci\'on m\'as alejada el
+calor baja de $10^{-300}$ y se queda en 0 en coma flotante; ah\'i la
+direcci\'on $X$ queda indefinida y el error llega a 28 p\'ixeles.
+\code{heat\_distance} lo detecta y duplica $t$ hasta que el m\'inimo de
+$u$ es representable (con $t=2$ es suficiente en este mapa).
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{rrrrrrr}
+\toprule
+$m$ & $t$ usado & $\overline{|e|}$ rejilla & $\overline{|T-T_{FM}|}$ mapa & $T(\mathbf{x}_g)$ & Longitud & Tiempo (s)\\
+\midrule
+1 & 2 & 0.546 & 4.09 & 528.33 & 523.24 & 3.11\\
+2 & 2 & 0.523 & 4.09 & 528.33 & 523.24 & 2.16\\
+4 & 4 & 0.530 & 5.40 & 530.48 & 523.69 & 2.01\\
+16 & 16 & 0.687 & 8.99 & 535.36 & 525.03 & 2.08\\
+64 & 64 & 1.102 & 14.28 & 538.12 & 530.95 & 1.89\\
+\bottomrule
+\end{tabular}
+\caption{M\'etodo del calor. \emph{Rejilla}: $201\times201$ sin
+obst\'aculos, error frente a la distancia exacta. \emph{Mapa}: diferencia
+media con FM de segundo orden y 8 vecinos, $T$ en el destino y longitud
+del camino (caso 1; FM da 521,72).}
+\label{tab:calor}
+\end{table}
+
+\paragraph{Valoraci\'on.} Es menos preciso que FM de segundo orden y
+solo calcula distancias, es decir, velocidad uniforme. FM$^2$ no puede
+hacerse tal cual con \'el, aunque s\'i su primera pasada. Como contrapartida,
+el resultado es suave, no tiene orden de aceptaci\'on que pueda fallar,
+y se reutiliza para muchas consultas.
+
+%======================================================================
+\section{Extracci\'on del camino}
+\label{sec:extraccion}
+%======================================================================
+
+\subsection{La ecuaci\'on del camino}
+
+En el caso is\'otropo, el camino \'optimo es la curva de m\'aximo
+descenso de $T$ desde el destino hasta la fuente:
+\begin{equation}
+  \frac{d\x}{ds}=-\frac{\nabla T}{|\nabla T|},\qquad \x(0)=\x_g .
+  \label{eq:ode}
+\end{equation}
+
+\paragraph{Caso anis\'otropo.} La direcci\'on correcta ya no es
+$-\nabla T$. Para avanzar con velocidad m\'axima de bajada de $T$, se
+busca el desplazamiento $\vv$ que minimiza el coste $|\vv|_M$ con un
+descenso dado $\nabla T\cdot\vv=-1$. Con multiplicadores de Lagrange,
+$M\vv\propto\nabla T$, es decir,
+\begin{equation}
+  \frac{d\x}{ds}=-\frac{M^{-1}\nabla T}{|M^{-1}\nabla T|} .
+  \label{eq:ode_aniso}
+\end{equation}
+La tabla~\ref{tab:anisodesc} muestra la diferencia. Con
+$-M^{-1}\nabla T$, el coste del camino coincide con $T(\x_g)$, como debe
+ser. Con $-\nabla T$, el camino cuesta entre un 5\,\% y un 13\,\% m\'as,
+y en un caso ni siquiera llega a la fuente.
+
+\begin{table}[H]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+M\'etrica & $T(\mathbf{x}_g)$ & Coste con $-M^{-1}\nabla T$ & Coste con $-\nabla T$\\
+\midrule
+Constante, $r=2$, $0^\circ$ & 674.6 & 673.2 & 711.1\\
+Constante, $r=3$, $45^\circ$ & 933.2 & 932.7 & no llega\\
+FM$^2$ paralelo a paredes, $r=3$ & 720.3 & 717.4 & 809.4\\
+\bottomrule
+\end{tabular}
+\caption{Caso 1 con tres m\'etricas anis\'otropas: tiempo calculado en el
+destino y coste real (integral de $|d\x|_M$) del camino extra\'ido con
+cada direcci\'on de descenso.}
+\label{tab:anisodesc}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.6\linewidth]{figs/aniso_paths.png}
+\caption{M\'etrica constante, horizontal dos veces m\'as r\'apida.
+Azul: descenso por $-M^{-1}\nabla T$ (tramos rectos, la geod\'esica
+correcta). Naranja: descenso ingenuo por $-\nabla T$.}
+\label{fig:aniso}
+\end{figure}
+
+\subsection{Campo de direcciones}
+
+\paragraph{Gradiente que respeta obst\'aculos.} Para cada eje se usa la
+diferencia centrada si existen los dos vecinos y $T$ es mon\'otono en
+ese eje (zona suave). Si no (zona cresta, celda contigua a una pared o a una
+zona no calculada), se usa la diferencia hacia el vecino de menor $T$,
+que es la que sirve para descender. Nunca se usan celdas de obst\'aculo.
+
+\paragraph{Campo continuo.} El gradiente (y, en el caso anis\'otropo, la
+m\'etrica) se interpola bilinealmente entre nodos, de modo que la
+direcci\'on var\'ia de forma continua. Si se usara la direcci\'on de la
+celda m\'as cercana, el camino saltar\'ia entre unas pocas direcciones
+discretas, creando un patr\'on de zigzag en el camino.
+
+\subsection{Integradores para el descenso del gradiente}
+
+La ecuaci\'on~\eqref{eq:ode} se parametriza por longitud de arco: cada
+paso avanza la misma distancia $h$, y la direcci\'on se normaliza en cada
+evaluaci\'on. Sea $\mathbf d(\x)$ el campo unitario.
+
+\begin{description}
+\item[Discreto] Paso al vecino de 8-vecindad con menor $T$. No usa el
+  gradiente; sirve de referencia. Sus caminos solo tienen 8 direcciones y
+  son claramente m\'as largos (zigzag).
+\item[Euler] $\x_{k+1}=\x_k+h\,\mathbf d(\x_k)$. Una evaluaci\'on por
+  paso, error global $O(h)$.
+\item[Heun (RK2)]
+  $\x_{k+1}=\x_k+h\,\widehat{\mathbf d(\x_k)+\mathbf d(\x_k+h\mathbf d(\x_k))}$,
+  donde $\widehat{\cdot}$ normaliza. Dos evaluaciones, $O(h^2)$.
+\item[RK4] Runge--Kutta cl\'asico, cuatro evaluaciones, $O(h^4)$.
+\item[RK45 adaptativo] Dormand--Prince 5(4) (Dormand y Prince, 1980):
+  siete evaluaciones por paso dan dos soluciones, de orden 5 y 4, cuya
+  diferencia $\varepsilon$ estima el error. El paso se acepta si
+  $\varepsilon\le\text{tol}$ y se ajusta con
+  \[
+    h_{\rm nuevo}=h\cdot 0{,}9\,(\text{tol}/\varepsilon)^{1/5},
+  \]
+  limitado a $[h_{\min},h_{\max}]=[0{,}05;\,4]$ p\'ixeles. Da pasos largos
+  en los tramos rectos y cortos en las curvas.
+\end{description}
+
+\paragraph{Seguridad frente a obst\'aculos.} Un paso solo se acepta si
+el punto nuevo cae en una celda libre y, si el paso es mayor que un
+p\'ixel, si el segmento entero es libre. Al rodear una esquina convexa,
+por la que pasa la geod\'esica, los m\'etodos de paso fijo reintentan con
+$h/2$ y $h/4$, y RK45 reduce el paso. Si todo falla, o si tras recorrer
+3 p\'ixeles no ha bajado $T$, se da un paso discreto de respaldo, que se
+contabiliza.
+
+\subsection{Postproceso}
+
+\begin{description}
+\item[Atajos por l\'inea de vista] (\code{shortcut\_path}). Desde cada
+  v\'ertice se salta al m\'as lejano visible en l\'inea recta. Con
+  velocidad uniforme el segmento recto entre dos puntos visibles es
+  \'optimo, y el resultado es una poligonal con v\'ertices en las
+  esquinas de los obst\'aculos: la forma exacta de una geod\'esica en un
+  dominio poligonal. \textbf{Solo es v\'alido con velocidad uniforme e
+  is\'otropa}: con FM$^2$ o con m\'etrica anis\'otropa, el segmento recto
+  no es el camino de menor tiempo, y la biblioteca lo rechaza.
+\item[Remuestreo] (\code{resample\_path}) a paso constante, \'util tras
+  RK45 o tras los atajos.
+\end{description}
+
+\subsection{Resultados}
+
+La tabla~\ref{tab:extraccion} compara los m\'etodos sobre el mismo $T$.
+La \emph{desviaci\'on} es la m\'axima distancia a un camino de referencia
+calculado con RK4 y $h=0{,}1$.
+\begin{itemize}
+\item El descenso discreto se aleja hasta 22 p\'ixeles de la referencia
+  y es un 4--7\,\% m\'as caro. Es el zigzag que se quer\'ia evitar.
+\item Con $h=0{,}5$, Euler, Heun y RK4 quedan a menos de 0,6 p\'ixeles
+  de la referencia: con un campo interpolado de forma continua, el
+  integrador influye poco, y lo que domina es la calidad de $T$.
+\item Con pasos largos se nota el orden. Euler con $h=2$ oscila en los
+  tramos donde la direcci\'on cambia (giros de hasta $178^\circ$ en
+  FM$^2$), mientras que RK4 con $h=2$ sigue a 0,03--0,33 p\'ixeles de
+  la referencia.
+\item RK45 alcanza la misma precisi\'on que RK4 con unas cuatro veces
+  menos evaluaciones del campo y siete veces menos puntos. A cambio, el
+  camino es una poligonal de v\'ertices separados. Si se necesita una
+  curva suave, se puede remuestrear o interpolar con un spline.
+\item Los atajos reducen el camino de FM a una poligonal de 6 v\'ertices
+  pegada a las esquinas.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\scriptsize
+\begin{tabular}{llrrrrrr}
+\toprule
+Campo & M\'etodo & Coste & Puntos & Evaluaciones & Giro m\'ax. & Desviaci\'on & Respaldo\\
+\midrule
+FM & discreto & 543.36 & 493 & 0 & 51 & 21.72 & 0\\
+FM & Euler, $h=0{,}5$ & 522.37 & 1045 & 1043 & 48 & 0.28 & 0\\
+FM & Euler, $h=2$ & 524.69 & 264 & 262 & 60 & 1.16 & 0\\
+FM & Heun, $h=0{,}5$ & 523.11 & 1047 & 2100 & 124 & 0.11 & 1\\
+FM & RK4, $h=0{,}5$ & 521.72 & 1046 & 4192 & 52 & 0.51 & 0\\
+FM & RK4, $h=2$ & 522.20 & 263 & 1044 & 48 & 0.33 & 0\\
+FM & RK45 adaptativo & 522.73 & 144 & 1083 & 77 & 0.34 & 1\\
+FM & RK4 + atajos & 522.55 & 6 & -- & -- & 1.22 & --\\
+\midrule
+FM$^2$ ($d_{\rm sat}=20$) & discreto & 619.88 & 525 & 0 & 45 & 22.76 & 0\\
+FM$^2$ ($d_{\rm sat}=20$) & Euler, $h=0{,}5$ & 582.01 & 1162 & 1160 & 4 & 0.14 & 0\\
+FM$^2$ ($d_{\rm sat}=20$) & Euler, $h=2$ & 584.02 & 293 & 291 & 178 & 1.00 & 0\\
+FM$^2$ ($d_{\rm sat}=20$) & Heun, $h=0{,}5$ & 582.02 & 1161 & 2318 & 3 & 0.01 & 0\\
+FM$^2$ ($d_{\rm sat}=20$) & RK4, $h=0{,}5$ & 582.02 & 1161 & 4636 & 3 & 0.00 & 0\\
+FM$^2$ ($d_{\rm sat}=20$) & RK4, $h=2$ & 582.04 & 292 & 1160 & 5 & 0.03 & 0\\
+FM$^2$ ($d_{\rm sat}=20$) & RK45 adaptativo & 582.20 & 151 & 1064 & 8 & 0.10 & 0\\
+\bottomrule
+\end{tabular}
+\caption{M\'etodos de extracci\'on sobre $T$ de segundo orden y 8 vecinos
+(caso 1). \emph{Coste}: longitud (FM) o tiempo $\int ds/F$ (FM$^2$).
+\emph{Evaluaciones}: del campo de direcciones. \emph{Giro m\'ax.}:
+entre segmentos del camino remuestreado a 0,5 p\'ixeles.}
+\label{tab:extraccion}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/extract_zoom.png}
+\caption{Detalle de los caminos de FM (caso 1) cerca de dos esquinas.
+Los puntos rojos son los pasos de RK45.}
+\label{fig:zoom}
+\end{figure}
+
+%======================================================================
+\section{Resultados generales}
+%======================================================================
+
+\subsection{Precisi\'on sin obst\'aculos}
+
+En una rejilla vac\'ia, la soluci\'on exacta es la distancia eucl\'idea, lo
+que permite medir el error de cada variante (tabla~\ref{tab:errores},
+figuras~\ref{fig:mapas} y~\ref{fig:angulo}):
+\begin{itemize}
+\item El primer orden sobrestima siempre. Con 4 vecinos, el error
+  m\'aximo est\'a a $45^\circ$ de los ejes; con 8 vecinos se anula en las
+  diagonales y el error se reduce aproximadamente a la mitad.
+\item El segundo orden reduce el error entre 7 y 10 veces, pero solo si
+  la fuente se inicializa con un radio $r_0$ suficiente.
+\item Con segundo orden y $r_0\ge3$, los 8 vecinos aportan poco al error
+  medio, pero lo hacen menos dependiente de la direcci\'on.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\begin{tabular}{rlrrr}
+\toprule
+$r_0$ & Variante & $\overline{|e|}$ & $\max|e|$ & $\overline{e}$\\
+\midrule
+0 & 1er orden, 4 vec. & 0.887 & 1.545 & +0.887\\
+0 & 2o orden, 4 vec. & 0.193 & 0.329 & +0.193\\
+0 & 1er orden, 8 vec. & 0.362 & 0.721 & +0.362\\
+0 & 2o orden, 8 vec. & 0.414 & 0.681 & -0.414\\
+\midrule
+1.5 & 1er orden, 4 vec. & 0.802 & 1.418 & +0.802\\
+1.5 & 2o orden, 4 vec. & 0.164 & 0.298 & -0.157\\
+1.5 & 1er orden, 8 vec. & 0.362 & 0.721 & +0.362\\
+1.5 & 2o orden, 8 vec. & 0.414 & 0.681 & -0.414\\
+\midrule
+3 & 1er orden, 4 vec. & 0.715 & 1.290 & +0.715\\
+3 & 2o orden, 4 vec. & 0.100 & 0.188 & -0.080\\
+3 & 1er orden, 8 vec. & 0.335 & 0.678 & +0.335\\
+3 & 2o orden, 8 vec. & 0.090 & 0.173 & -0.090\\
+\midrule
+5 & 1er orden, 4 vec. & 0.607 & 1.132 & +0.607\\
+5 & 2o orden, 4 vec. & 0.060 & 0.105 & -0.046\\
+5 & 1er orden, 8 vec. & 0.295 & 0.617 & +0.295\\
+5 & 2o orden, 8 vec. & 0.051 & 0.106 & -0.051\\
+\bottomrule
+\end{tabular}
+\caption{Error $e=T-d$ (p\'ixeles) en una rejilla de $201\times201$ sin
+obst\'aculos, seg\'un el radio de inicializaci\'on exacta $r_0$.
+$\overline{e}$ es el error medio con signo.}
+\label{tab:errores}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{figs/error_maps.png}
+\caption{Mapas de $|T-d|$ con $r_0=3$ (misma escala de color).}
+\label{fig:mapas}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\linewidth]{figs/error_angle.png}
+\caption{Error relativo a unos 80 p\'ixeles de la fuente, en funci\'on de
+la direcci\'on del frente.}
+\label{fig:angulo}
+\end{figure}
+
+\subsection{Planificaci\'on con FM en \code{room\_test.png}}
+
+La tabla~\ref{tab:mapa} resume dos casos (caso 1: de $(x,y)=(100,300)$ a
+$(440,300)$; caso 2: de $(60,40)$ a $(580,380)$). Todos los m\'etodos dan
+caminos casi id\'enticos (figura~\ref{fig:caminos}): el m\'etodo influye
+mucho menos en el camino que en el valor de $T$. La longitud del camino
+es una medida m\'as fiable que $T(\x_g)$, porque el descenso continuo
+corrige en parte el error de $T$.
+
+\begin{table}[H]
+\centering
+\small
+\begin{tabular}{clrrrrr}
+\toprule
+Caso & M\'etodo & $T(\mathbf{x}_g)$ & Longitud & Nodos & Tiempo (s) & Respaldo\\
+\midrule
+1 & 1er orden, 4 vec. & 525.77 & 522.32 & 207341 & 1.89 & 0\\
+1 & 2o orden, 4 vec. & 522.97 & 522.12 & 207341 & 1.99 & 0\\
+1 & 1er orden, 8 vec. & 523.26 & 522.06 & 207341 & 7.13 & 0\\
+1 & 2o orden, 8 vec. & 521.55 & 521.72 & 207341 & 8.60 & 0\\
+1 & FM* ($w=0{,}9$), 1er orden, 8 vec. & 526.20 & 522.48 & 70763 & 2.56 & 1\\
+1 & Fast Sweeping & 525.77 & 522.32 & 207341 & 0.61 & 0\\
+1 & M\'etodo del calor & 528.33 & 523.24 & 207341 & 3.14 & 0\\
+1 & Hopf-Lax isotropo, 8 vec. & 522.75 & 521.93 & 207341 & 6.15 & 0\\
+\midrule
+2 & 1er orden, 4 vec. & 642.70 & 637.96 & 207341 & 1.89 & 0\\
+2 & 2o orden, 4 vec. & 638.02 & 637.69 & 207341 & 2.43 & 0\\
+2 & 1er orden, 8 vec. & 639.25 & 637.64 & 207341 & 6.51 & 0\\
+2 & 2o orden, 8 vec. & 637.31 & 637.53 & 207341 & 8.37 & 0\\
+2 & FM* ($w=0{,}9$), 1er orden, 8 vec. & 642.59 & 638.46 & 80020 & 2.70 & 0\\
+2 & Fast Sweeping & 642.70 & 637.96 & 207341 & 0.49 & 0\\
+2 & M\'etodo del calor & 644.11 & 638.96 & 207341 & 3.04 & 0\\
+2 & Hopf-Lax isotropo, 8 vec. & 638.22 & 637.54 & 207341 & 6.01 & 0\\
+\bottomrule
+\end{tabular}
+\caption{Resultados en el mapa del repositorio (Python puro; los tiempos
+son orientativos). \emph{Respaldo}: pasos discretos en la extracci\'on
+del camino.}
+\label{tab:mapa}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\linewidth]{figs/compare_paths.png}
+\caption{Caminos del caso 1 con los distintos m\'etodos.}
+\label{fig:caminos}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.75\linewidth]{figs/fmstar.png}
+\caption{FM$^*$ ($w=0{,}9$, 8 vecinos) en el caso 2: solo se calcula $T$
+en la zona coloreada.}
+\label{fig:fmstar}
+\end{figure}
+
+%======================================================================
+\section{Organizaci\'on del c\'odigo}
+%======================================================================
+
+{\sloppy
+\begin{description}
+\item[\code{fmplanner/maps.py}] Carga del mapa, validaci\'on de puntos,
+  visibilidad de segmentos, distancia a obst\'aculos y velocidad de
+  FM$^2$ (\code{fm2\_speed}).
+\item[\code{fmplanner/fm.py}] \code{arrival\_time} (par\'ametros
+  \code{order}, \code{neighbors}, \code{goal}, \code{heuristic},
+  \code{heuristic\_weight}, \code{init\_radius} y \code{combine}), los
+  atajos \code{fm\_first\_order}, \code{fm\_second\_order},
+  \code{fm\_eight\_neighbors} y \code{fm\_star}, y \code{fast\_sweeping}.
+\item[\code{fmplanner/anisotropic.py}] M\'etricas y
+  \code{anisotropic\_arrival\_time}.
+\item[\code{fmplanner/heat.py}] \code{heat\_distance} (requiere
+  \code{scipy}).
+\item[\code{fmplanner/paths.py}] Gradiente con obst\'aculos,
+  \code{extract\_path} (\code{method} = \code{discrete}, \code{euler},
+  \code{heun}, \code{rk4} o \code{rk45}; \code{metric} para el caso
+  anis\'otropo), \code{shortcut\_path}, \code{resample\_path} y
+  estad\'isticas.
+\item[\code{fmplanner/planner.py}] \code{plan(...)}: c\'alculo y
+  extracci\'on en una llamada.
+\item[\code{fmplanner/plotting.py}] Figuras y selecci\'on de puntos con el
+  rat\'on.
+\item[\code{fmplanner/cli.py}] Opciones comunes de l\'inea de comandos.
+\item[\code{fm\_tuto.py}, \code{fm2\_tuto.py}] Programas principales
+  (equivalentes a \code{FM\_tuto.m} y \code{FM2\_tuto.m}).
+\item[\code{benchmark.py}] Genera las tablas y figuras de este documento.
+\end{description}
+}
+
+\begin{thebibliography}{99}
+\bibitem{sethian96} J.\,A.~Sethian. A fast marching level set method for
+  monotonically advancing fronts. \emph{Proc. Natl. Acad. Sci. USA},
+  93(4):1591--1595, 1996.
+  \href{https://doi.org/10.1073/pnas.93.4.1591}{\texttt{doi:10.1073/pnas.93.4.1591}} \\
+  Versi\'on gratuita: \href{https://pmc.ncbi.nlm.nih.gov/articles/PMC39986}{\texttt{PubMed Central PMC39986}}
+\bibitem{sethian99} J.\,A.~Sethian. \emph{Level Set Methods and Fast
+  Marching Methods}. Cambridge University Press, 2.\textordfeminine\ ed.,
+  1999.
+  \href{https://math.berkeley.edu/~sethian/2006/Publications/Book/2006/book_1999.html}{\texttt{math.berkeley.edu/\textasciitilde sethian}}
+\bibitem{tsitsiklis95} J.\,N.~Tsitsiklis. Efficient algorithms for
+  globally optimal trajectories. \emph{IEEE Trans. Automatic Control},
+  40(9):1528--1538, 1995.
+  \href{https://doi.org/10.1109/9.412624}{\texttt{doi:10.1109/9.412624}}
+\bibitem{kimmel98} R.~Kimmel y J.\,A.~Sethian. Computing geodesic paths
+  on manifolds. \emph{Proc. Natl. Acad. Sci. USA}, 95(15):8431--8435,
+  1998.
+  \href{https://doi.org/10.1073/pnas.95.15.8431}{\texttt{doi:10.1073/pnas.95.15.8431}} \\
+  Versi\'on gratuita: \href{https://pmc.ncbi.nlm.nih.gov/articles/PMC21092}{\texttt{PubMed Central PMC21092}}
+\bibitem{hassouna07} M.\,S.~Hassouna y A.\,A.~Farag. Multistencils fast
+  marching methods: a highly accurate solution to the eikonal equation on
+  Cartesian domains. \emph{IEEE Trans. Pattern Analysis and Machine
+  Intelligence}, 29(9):1563--1574, 2007.
+  \href{https://doi.org/10.1109/TPAMI.2007.1154}{\texttt{doi:10.1109/TPAMI.2007.1154}}
+\bibitem{zhao05} H.~Zhao. A fast sweeping method for eikonal equations.
+  \emph{Mathematics of Computation}, 74(250):603--627, 2005.
+  \href{https://doi.org/10.1090/S0025-5718-04-01678-3}{\texttt{doi:10.1090/S0025-5718-04-01678-3}}
+\bibitem{sv03} J.\,A.~Sethian y A.~Vladimirsky. Ordered upwind methods
+  for static Hamilton--Jacobi equations: theory and algorithms.
+  \emph{SIAM J. Numerical Analysis}, 41(1):325--363, 2003.
+  \href{https://doi.org/10.1137/S0036142901392742}{\texttt{doi:10.1137/S0036142901392742}}
+\bibitem{mirebeau14} J.-M.~Mirebeau. Anisotropic fast-marching on
+  Cartesian grids using lattice basis reduction. \emph{SIAM J. Numerical
+  Analysis}, 52(4):1573--1599, 2014.
+  \href{https://doi.org/10.1137/120861667}{\texttt{doi:10.1137/120861667}} \\
+  Versi\'on gratuita: \href{https://arxiv.org/abs/1201.1546}{\texttt{arXiv:1201.1546}}
+\bibitem{varadhan67} S.\,R.\,S.~Varadhan. On the behavior of the
+  fundamental solution of the heat equation with variable coefficients.
+  \emph{Comm. Pure Appl. Math.}, 20(2):431--455, 1967.
+  \href{https://doi.org/10.1002/cpa.3160200210}{\texttt{doi:10.1002/cpa.3160200210}}
+\bibitem{crane13} K.~Crane, C.~Weischedel y M.~Wardetzky. Geodesics in
+  heat: a new approach to computing distance based on heat flow.
+  \emph{ACM Trans. Graphics}, 32(5):152, 2013.
+  \href{https://doi.org/10.1145/2516971.2516977}{\texttt{doi:10.1145/2516971.2516977}} \\
+  Versi\'on gratuita: \href{https://arxiv.org/abs/1204.6216}{\texttt{arXiv:1204.6216}}
+\bibitem{dp80} J.\,R.~Dormand y P.\,J.~Prince. A family of embedded
+  Runge--Kutta formulae. \emph{J. Comput. Appl. Math.}, 6(1):19--26, 1980.
+  \href{https://doi.org/10.1016/0771-050X(80)90013-3}{\texttt{doi:10.1016/0771-050X(80)90013-3}}
+\bibitem{peyre10} G.~Peyr\'e, M.~P\'echaud, R.~Keriven y L.\,D.~Cohen.
+  Geodesic methods in computer vision and graphics. \emph{Foundations and
+  Trends in Computer Graphics and Vision}, 5(3--4):197--397, 2010.
+  \href{https://doi.org/10.1561/0600000029}{\texttt{doi:10.1561/0600000029}} \\
+  Versi\'on gratuita: \href{https://hal.archives-ouvertes.fr/hal-00528999}{\texttt{HAL hal-00528999}}
+\bibitem{valero} A.~Valero-G\'omez, J.\,V.~G\'omez, S.~Garrido y L.~Moreno.
+  Fast Marching Methods in Path Planning (\code{fmm\_path\_planning.pdf},
+  incluido en el repositorio original). Publicado como: The path to
+  efficiency: fast marching method for safer, more efficient mobile robot
+  trajectories. \emph{IEEE Robotics \& Automation Magazine},
+  20(4):111--120, 2013.
+  \href{https://ieeexplore.ieee.org/document/6582543}{\texttt{ieeexplore.ieee.org/document/6582543}} \\
+  PDF del repositorio:
+  \href{https://github.com/davizinho5/fast_marching_path_planning_examples/blob/main/fmm_path_planning.pdf}{\texttt{github.com/davizinho5/fast\_marching\_path\_planning\_examples}}
+\end{thebibliography}
+
+\end{document}
