@@ -5,6 +5,19 @@ Planificación de caminos con Fast Marching y métodos afines, en Python.
 Python 3.11. Instalación: `py -3.11 -m pip install -r requirements.txt`
 (scipy solo hace falta para el método del calor).
 
+
+## Teoría
+
+Para una revisión teórica profunda sobre las posibles implementaciones de FMM se recomiendad mirar: [Fast Methods for Eikonal Equations: An Experimental Survey](https://ieeexplore.ieee.org/document/8672778)
+
+Para una revisión explicativa para el uso de FMM, FM2 y FM Anisotrópico como algoritmo de cálculos de trayectrias en mapas 2D o 2,5D, se recomienda mirar: 
+- [The Path to Efficiency: Fast Marching Method for Safer, More Efficient Mobile Robot Trajectories](https://ieeexplore.ieee.org/document/6582543)
+- [An Anisotropic Fast Marching Method Applied to Path Planning for Mars Rovers](https://ieeexplore.ieee.org/abstract/document/8792479)
+
+El documento que acompaña a este repositorio, fm_teoria.pdf es meramente explicativo sobre los métodos que se encuentran en esta biblioteca. Las explicaciones que ahí se encuentras son muy someras y no pretenden ser educativas, simplemente informativas. Para una buena comprensión, sería altamente recomendable ampliar esta información. 
+
+
+
 ## Estructura
 
 ```
@@ -25,19 +38,6 @@ docs/             fm_teoria.tex (+ tablas), fm_teoria_completo.tex (todo en
                   un archivo), fm_teoria.pdf, figs/
 ```
 
-## Teoría
-
-```
-Para una revisión teórica profunda sobre las posibles implementaciones de FMM se recomiendad mirar: 
-[Fast Methods for Eikonal Equations: An Experimental Survey](https://ieeexplore.ieee.org/document/8672778)
-
-Para una revisión explicativa para el uso de FMM, FM2 y FM Anisotrópico como algoritmo de cálculos de trayectrias en mapas 2D o 2,5D, se recomienda mirar: 
-- [The Path to Efficiency: Fast Marching Method for Safer, More Efficient Mobile Robot Trajectories](https://ieeexplore.ieee.org/document/6582543)
-- [An Anisotropic Fast Marching Method Applied to Path Planning for Mars Rovers](https://ieeexplore.ieee.org/abstract/document/8792479)
-
-El documento que acompaña a este repositorio, fm_teoria.pdf es meramente explicativo sobre los métodos que se encuentran en esta biblioteca. Las explicaciones que ahí se encuentras son muy someras y no pretenden ser educativas, simplemente informativas. Para una buena comprensión, sería altamente recomendable ampliar esta información. 
-
-```
 
 ## Uso rápido
 
